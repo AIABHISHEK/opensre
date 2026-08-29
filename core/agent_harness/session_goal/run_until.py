@@ -81,7 +81,7 @@ def _scrub_progress_tags(result: TurnResult) -> TurnResult:
     )
 
 
-def _paint(
+def _emit_progress(
     session: Any,
     active: SessionGoal,
     on_progress: ProgressFn | None,
@@ -93,13 +93,13 @@ def _paint(
     When ``rederive`` is false, keep ``active.last_reason`` (e.g. the evaluate
     verdict) so we do not flash a stale "waiting…" line before "achieved".
     """
-    painted = refresh_session_goal_reason(active) if rederive else active
-    if not painted.last_reason.strip():
-        painted = refresh_session_goal_reason(painted)
-    attach_session_goal(session, painted)
+    emitted = refresh_session_goal_reason(active) if rederive else active
+    if not emitted.last_reason.strip():
+        emitted = refresh_session_goal_reason(emitted)
+    attach_session_goal(session, emitted)
     if on_progress is not None:
-        on_progress(painted)
-    return painted
+        on_progress(emitted)
+    return emitted
 
 
 def _announce_working(
@@ -107,7 +107,7 @@ def _announce_working(
     active: SessionGoal,
     on_progress: ProgressFn | None,
 ) -> SessionGoal:
-    """Paint a clear 'working now' line before a session-goal ``chat`` starts."""
+    """Emit a clear 'working now' line before a session-goal ``chat`` starts."""
     next_turn = min(active.turns_used + 1, active.max_outer_turns)
     working = active.with_reason(
         SessionGoalReason.working_session_turn(next_turn, active.max_outer_turns)
@@ -123,7 +123,7 @@ def _clear_host_autosubmit(session: Any) -> None:
     clear_pending_autosubmit(session)
 
 
-def _finish_outer_turn(
+def _finish_session_goal_turn(
     session: Any,
     active: SessionGoal,
     last: TurnResult,
@@ -131,18 +131,18 @@ def _finish_outer_turn(
     evaluate_fn: EvaluateFn,
     on_progress: ProgressFn | None,
 ) -> tuple[SessionGoal, TurnResult, bool]:
-    """Refresh → evaluate → single paint. Returns ``(goal, scrubbed, stop)``."""
+    """Refresh → evaluate → emit progress. Returns ``(goal, scrubbed, stop)``."""
     active = _refresh_active(session, active, last)
 
     if last.cancelled:
         active = active.with_status(SessionGoalStatus.CANCELLED)
-        active = _paint(session, active, on_progress)
+        active = _emit_progress(session, active, on_progress)
         _clear_host_autosubmit(session)
         return active, _scrub_progress_tags(last), True
 
     if getattr(session, "pending_user_choice", None) is not None:
         active = active.with_reason(SessionGoalReason.PAUSED_USER_CHOICE)
-        active = _paint(session, active, on_progress, rederive=False)
+        active = _emit_progress(session, active, on_progress, rederive=False)
         return active, _scrub_progress_tags(last), True
 
     next_status = evaluate_fn(active, last, session=session)
@@ -171,17 +171,17 @@ def _finish_outer_turn(
     last = _scrub_progress_tags(last)
 
     if next_status != SessionGoalStatus.ACTIVE:
-        active = _paint(session, active, on_progress, rederive=False)
+        active = _emit_progress(session, active, on_progress, rederive=False)
         _clear_host_autosubmit(session)
         return active, last, True
 
     if active.turns_used >= active.max_outer_turns:
         active = active.with_status(SessionGoalStatus.BUDGET_EXHAUSTED)
-        active = _paint(session, active, on_progress)
+        active = _emit_progress(session, active, on_progress)
         _clear_host_autosubmit(session)
         return active, last, True
 
-    # Still active under budget: skip paint here — ``_announce_working`` owns
+    # Still active under budget: skip progress notification here — ``_announce_working`` owns
     # the next status line so the TTY does not show two near-identical
     # ``◎ /goal active`` blocks back-to-back before the continuation turn.
     return active, last, False
@@ -254,7 +254,7 @@ def run_until_session_goal(
         active = active.record_turn()
         attach_session_goal(session, active)
 
-    active, last, stop = _finish_outer_turn(
+    active, last, stop = _finish_session_goal_turn(
         session,
         active,
         last,
@@ -267,13 +267,13 @@ def run_until_session_goal(
     while active.status == SessionGoalStatus.ACTIVE:
         if cancel_requested is not None and cancel_requested():
             active = active.with_status(SessionGoalStatus.CANCELLED)
-            active = _paint(session, active, on_progress)
+            active = _emit_progress(session, active, on_progress)
             _clear_host_autosubmit(session)
             break
 
         if active.turns_used >= active.max_outer_turns:
             active = active.with_status(SessionGoalStatus.BUDGET_EXHAUSTED)
-            active = _paint(session, active, on_progress)
+            active = _emit_progress(session, active, on_progress)
             _clear_host_autosubmit(session)
             break
 
@@ -281,7 +281,7 @@ def run_until_session_goal(
         last = chat(continuation_prompt(active))
         active = active.record_turn()
         attach_session_goal(session, active)
-        active, last, stop = _finish_outer_turn(
+        active, last, stop = _finish_session_goal_turn(
             session,
             active,
             last,
